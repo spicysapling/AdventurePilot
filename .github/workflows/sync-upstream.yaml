@@ -4,11 +4,21 @@ name: Sync fork from upstream
 #
 # This workflow lives on `fork-ci` (the fork's DEFAULT branch) on purpose: scheduled workflows only
 # fire from the default branch, and committing it to `dev` would leave `dev` permanently one commit
-# ahead of upstream, so it could never fast-forward again. `fork-ci` holds only this file; `dev`
-# stays an exact mirror of upstream.
+# ahead of upstream, so it could never fast-forward again. `fork-ci` holds only this file.
+#
+# Branch mapping (MIRRORS below, `<upstream branch>:<fork branch>`): since 2026-11-29 upstream's
+# `dev` is a PREBUILT -- a single orphan commit force-pushed by its build CI on every `dev-src`
+# push -- and the source lives on `dev-src`. This fork's `dev` stays a SOURCE branch (the device
+# builds it at boot), so it mirrors upstream `dev-src`, not upstream `dev`. Mirroring the same-named
+# branch is what broke the sync ("No common ancestor"): an orphan can never be fast-forwarded to.
+#
+# Do NOT add a fork branch named `*-src` (or `upcoming/*`): upstream's build-prebuilt-arm.yaml
+# triggers on pushes to those names and would force-push the matching tier branch (`dev-src` ->
+# `dev`) in THIS repo, replacing the source mirror with a prebuilt.
 #
 # Fast-forward ONLY. If a mirrored branch has commits upstream lacks, the run fails loudly instead
-# of creating a merge commit; keep local work on other branches.
+# of creating a merge commit; keep local work on other branches. The ref update is sent with
+# force=false, so GitHub itself rejects anything that is not a fast-forward.
 #
 # Token: the built-in GITHUB_TOKEN cannot push changes to .github/workflows/ files. When upstream
 # touches those, the sync needs the UPSTREAM_SYNC_TOKEN secret: a fine-grained PAT on this repo
@@ -25,7 +35,7 @@ permissions:
 
 env:
   UPSTREAM: AdventurePilotDev/AdventurePilot
-  BRANCHES: dev             # space-separated list of branches to mirror
+  MIRRORS: dev-src:dev      # space-separated `<upstream branch>:<fork branch>` pairs
 
 jobs:
   sync:
@@ -39,27 +49,52 @@ jobs:
           rc=0
           up_owner="${UPSTREAM%%/*}"
           me_owner="${GITHUB_REPOSITORY%%/*}"
-          for b in $BRANCHES; do
-            cmp=$(gh api "repos/$GITHUB_REPOSITORY/compare/$up_owner:$b...$me_owner:$b" \
-                    --jq '"\(.ahead_by) \(.behind_by)"') || { echo "::error::$b: compare failed"; rc=1; continue; }
+          for pair in $MIRRORS; do
+            src="${pair%%:*}"; dst="${pair#*:}"
+            case "$dst" in
+              *-src|upcoming/*) echo "::error::refusing to mirror into '$dst': that name triggers the prebuilt build (see the header of this file)."; rc=1; continue ;;
+            esac
+
+            # Compare inside the fork network: base = upstream src, head = fork dst.
+            cmp=$(gh api "repos/$GITHUB_REPOSITORY/compare/$up_owner:$src...$me_owner:$dst" \
+                    --jq '"\(.ahead_by) \(.behind_by)"') || { echo "::error::$dst: compare against $UPSTREAM $src failed"; rc=1; continue; }
             ahead=${cmp% *}; behind=${cmp#* }
             if [ "$ahead" != "0" ]; then
-              echo "::error::$b has $ahead commit(s) upstream lacks; refusing to merge. Move them to another branch or reset $b to upstream."
+              echo "::error::$dst has $ahead commit(s) $UPSTREAM $src lacks; refusing to merge. Move them to another branch or reset $dst to upstream."
               rc=1; continue
             fi
             if [ "$behind" = "0" ]; then
-              echo "$b: already up to date with $UPSTREAM."
+              echo "$dst: already up to date with $UPSTREAM $src."
               continue
             fi
-            if out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch="$b" 2>&1); then
-              echo "$b: fast-forwarded $behind commit(s) from $UPSTREAM."
-              echo "- \`$b\`: +$behind commit(s) from $UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
+
+            sha=$(gh api "repos/$UPSTREAM/commits/$src" --jq .sha) || { echo "::error::$src: could not resolve the upstream head"; rc=1; continue; }
+
+            # Fast path: move the ref through the API (forks share upstream's objects, so no transfer).
+            # Fallback: a real fetch + non-force push, for when the API cannot see the object yet.
+            if out=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$dst" -f sha="$sha" -F force=false 2>&1); then
+              ok=1
             else
               echo "$out"
+              echo "$dst: ref update through the API failed; falling back to fetch + push."
+              ok=0
+              tmp=$(mktemp -d)
+              if git init -q "$tmp" \
+                 && git -C "$tmp" fetch -q --no-tags "https://github.com/$UPSTREAM.git" "refs/heads/$src" \
+                 && git -C "$tmp" push -q "https://x-access-token:${GH_TOKEN}@github.com/$GITHUB_REPOSITORY.git" "$sha:refs/heads/$dst"; then
+                ok=1
+              fi
+              rm -rf "$tmp"
+            fi
+
+            if [ "$ok" = "1" ]; then
+              echo "$dst: fast-forwarded $behind commit(s) to $UPSTREAM $src ${sha:0:10}."
+              echo "- \`$dst\`: +$behind commit(s) from $UPSTREAM \`$src\` (\`${sha:0:10}\`)" >> "$GITHUB_STEP_SUMMARY"
+            else
               if [ "$HAS_PAT" != "true" ]; then
-                echo "::error::$b: sync failed using GITHUB_TOKEN. If upstream changed a workflow file, add the UPSTREAM_SYNC_TOKEN secret (see the header of this file)."
+                echo "::error::$dst: sync failed using GITHUB_TOKEN. If upstream changed a workflow file, add the UPSTREAM_SYNC_TOKEN secret (see the header of this file)."
               else
-                echo "::error::$b: sync failed. Check that UPSTREAM_SYNC_TOKEN has not expired."
+                echo "::error::$dst: sync failed. Check that UPSTREAM_SYNC_TOKEN has not expired and has Contents + Workflows read/write."
               fi
               rc=1
             fi
